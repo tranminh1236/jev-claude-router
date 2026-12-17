@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadEnv } from "../src/env.mjs";
 import { DRAIN_MS, defaultPort, startDaemon, stopDaemon, restartDaemon, daemonStatus, statePaths } from "../src/daemon.mjs";
 import { installAgent, uninstallAgent, verifyAgent } from "../src/launchd.mjs";
 import { preflight } from "../src/preflight.mjs";
+import { routeClaude, unrouteClaude } from "../src/claude-settings.mjs";
 import { USER_SETTINGS } from "../src/settings.mjs";
 
 // Same as every other launcher: a manually-run `jev-daemon start` still needs the proxy's
@@ -22,16 +23,82 @@ function flagValue(name, fallback) {
 
 const port = Number(flagValue("--port", defaultPort()));
 
+/**
+ * `start` and `stop` own the settings pointer, not just the process. A daemon that is up but
+ * not referenced by `~/.claude/settings.json` routes nothing, and a daemon that is down but
+ * still referenced sends every new session at a closed port - the two halves of the same
+ * mistake, which is why both commands touch it. Both directions go through
+ * claude-settings.mjs's bookkeeping, so `stop` takes out exactly what `start` put in and never
+ * a key the user set themselves.
+ */
+function routeSettings(portUsed) {
+  try {
+    const { changed } = routeClaude({ file: USER_SETTINGS, bookkeeping: statePaths().install, port: portUsed });
+    for (const key of changed) {
+      process.stderr.write(`[jev-daemon] + ${key}\n`);
+    }
+    if (changed.length > 0) {
+      process.stderr.write(`[jev-daemon] claude now routes through 127.0.0.1:${portUsed}\n`);
+    }
+    return true;
+  } catch (err) {
+    // Not fatal on purpose: the proxy is still useful to a client pointed at it by hand, and
+    // refusing to serve because settings.json is unwritable would leave the port dead too.
+    process.stderr.write(`[jev-daemon] could not point claude at this port: ${err.message}\n`);
+    return false;
+  }
+}
+
+function unrouteSettings() {
+  try {
+    const { restored } = unrouteClaude({ file: USER_SETTINGS, bookkeeping: statePaths().install });
+    for (const key of restored) {
+      process.stderr.write(`[jev-daemon] - ${key}\n`);
+    }
+    if (restored.length > 0) {
+      process.stderr.write(`[jev-daemon] claude settings restored\n`);
+    }
+    return true;
+  } catch (err) {
+    process.stderr.write(`[jev-daemon] could not restore claude settings: ${err.message}\n`);
+    return false;
+  }
+}
+
+/**
+ * Records that routing is off because someone asked for it, rather than because a process
+ * died. Everything that can bring the daemon back on its own - the SessionStart hook held in a
+ * live session's memory, launchd's RunAtLoad at login - consults this before re-patching, so
+ * `stop` survives them. Only `start`/`restart`/`install` clear it.
+ */
+function markStopped() {
+  const paths = statePaths();
+  mkdirSync(paths.dir, { recursive: true });
+  writeFileSync(paths.stopped, `${new Date().toISOString()}\n`);
+}
+
+function clearStopped() {
+  rmSync(statePaths().stopped, { force: true });
+}
+
 async function cmdStart() {
   try {
+    // Before startDaemon, not after: the supervised path routes from inside runForeground,
+    // which reads this marker as it comes up. Not in --foreground mode, though - that mode is
+    // whatever is supervising this daemon (launchd's RunAtLoad, the hook's revive), not the
+    // person typing `start`, so it must inherit a stop rather than clear it.
+    if (!foreground) clearStopped();
     const { port: boundPort, pid, already, via } = await startDaemon({ port, foreground });
     // In --foreground mode startDaemon never returns (see src/daemon.mjs) - it is the process
-    // being supervised, so this line only runs for the detached path a human invokes directly.
+    // being supervised, so the routing below only runs for the detached path a human invokes
+    // directly. The supervised path routes from inside runForeground, before it accepts a
+    // connection, so exactly one of the two ever writes the patch for a given start.
     process.stderr.write(
       already
         ? `[jev-daemon] already running on port ${boundPort} (pid ${pid})\n`
         : `[jev-daemon] started on port ${boundPort} (pid ${pid}, via ${via})\n`,
     );
+    routeSettings(boundPort);
     return true;
   } catch (err) {
     process.stderr.write(`[jev-daemon] ${err.message}\n`);
@@ -43,26 +110,32 @@ async function cmdStop() {
   const { stopped, via } = await stopDaemon();
   if (via === "none") {
     process.stderr.write(`[jev-daemon] not running\n`);
-    return true; // Nothing to stop is not a failure - stop is idempotent.
-  }
-  if (stopped) {
+  } else if (stopped) {
     process.stderr.write(`[jev-daemon] stopped (${via})\n`);
     process.stderr.write(
       `[jev-daemon] replies already streaming finish first, for up to ${DRAIN_MS / 1000}s\n`,
     );
-    // The proxy's base URL in settings.json never changes just because the daemon stopped -
-    // any session opened before this still points at the now-dead port until it is restarted.
-    process.stderr.write(`[jev-daemon] sessions already open still point at this port until you restart them\n`);
-    return true;
+  } else {
+    process.stderr.write(`[jev-daemon] could not stop it (${via}); see daemon.log\n`);
+    // Still serving, so still the right thing for settings to point at - leave the patch alone.
+    return false;
   }
-  process.stderr.write(`[jev-daemon] could not stop it (${via}); see daemon.log\n`);
-  return false;
+  // Unconditional even when nothing was running: a daemon that died on its own leaves exactly
+  // the same debris as one stopped by hand (settings still naming its port), and `stop` is the
+  // command a person reaches for to clear that.
+  unrouteSettings();
+  markStopped();
+  process.stderr.write(`[jev-daemon] routing stays off until \`jev-daemon start\`\n`);
+  process.stderr.write(`[jev-daemon] sessions already open keep the old port until you restart them\n`);
+  return true;
 }
 
 async function cmdRestart() {
   try {
+    clearStopped();
     const { port: boundPort, pid, via } = await restartDaemon({ port });
     process.stderr.write(`[jev-daemon] restarted on port ${boundPort} (pid ${pid}, via ${via})\n`);
+    routeSettings(boundPort);
     return true;
   } catch (err) {
     process.stderr.write(`[jev-daemon] ${err.message}\n`);
@@ -79,6 +152,11 @@ async function cmdStatus() {
   }
 
   const { ok, reasons } = verifyAgent({});
+  process.stderr.write(
+    existsSync(statePaths().stopped)
+      ? `[jev-daemon] routing: off (stopped by hand; \`jev-daemon start\` turns it back on)\n`
+      : `[jev-daemon] routing: on through 127.0.0.1:${status.port}\n`,
+  );
   if (status.plist) {
     process.stderr.write(`[jev-daemon] launchd agent: ${status.plist}\n`);
   }
@@ -94,6 +172,7 @@ async function cmdStatus() {
 
 async function cmdInstall() {
   try {
+    clearStopped();
     const { plist, patched } = await installAgent({ port });
     for (const key of patched.changed) {
       process.stderr.write(`[jev-daemon] + ${key}\n`);
@@ -134,6 +213,7 @@ async function cmdPreflight() {
     sessions: join(daemonPaths.dir, "sessions.json"),
     settings: USER_SETTINGS,
     bookkeeping: daemonPaths.install,
+    stopped: daemonPaths.stopped,
   };
 
   const { notice } = await preflight({ input, port, paths });
@@ -147,6 +227,9 @@ async function cmdUninstall() {
     for (const key of restored) {
       process.stderr.write(`[jev-daemon] - ${key}\n`);
     }
+    // Uninstall is a stop too, and a more final one: leaving the marker off would let a session
+    // that still has the hook in memory spawn an unsupervised daemon and patch settings back on.
+    markStopped();
     process.stderr.write(`[jev-daemon] uninstalled\n`);
     return true;
   } catch (err) {

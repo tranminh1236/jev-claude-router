@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, statSync, mkdirSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { patchSettings, unpatchSettings } from "../src/claude-settings.mjs";
+import { patchSettings, unpatchSettings, preflightHookCommand, routeClaude, unrouteClaude } from "../src/claude-settings.mjs";
 
 // NTFS has no POSIX permission bits - chmod/stat mode on Windows collapses to a coarse
 // read-only attribute, never 0600/0500/etc - so anything asserting an exact octal mode, or
@@ -157,4 +157,43 @@ test("unpatch leaves a real model the user chose alone", () => {
 
   unpatchSettings({ file: s.file, bookkeeping: s.bookkeeping });
   assert.equal(s.read().model, "opus");
+});
+
+test("routeClaude points settings at the port, and the hook names the same port", () => {
+  const before = {
+    env: { CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN: "1" },
+    permissions: { allow: ["Bash(rtk git *)"] },
+    hooks: {},
+  };
+  const s = sandbox(before);
+
+  routeClaude({ file: s.file, bookkeeping: s.bookkeeping, port: 61999 });
+  const routed = s.read();
+  assert.equal(routed.env.ANTHROPIC_BASE_URL, "http://127.0.0.1:61999");
+  assert.equal(routed.env.CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN, "1", "an unrelated env key survives");
+  assert.equal(routed.hooks.SessionStart[0].hooks[0].command, preflightHookCommand(61999));
+  assert.deepEqual(routed.permissions, before.permissions);
+});
+
+test("unrouteClaude puts back exactly what routeClaude changed", () => {
+  const before = {
+    env: { CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN: "1" },
+    hooks: { SessionStart: [{ hooks: [{ type: "command", command: "gbrain hook session-start" }] }] },
+  };
+  const s = sandbox(before);
+
+  routeClaude({ file: s.file, bookkeeping: s.bookkeeping, port: 61820 });
+  unrouteClaude({ file: s.file, bookkeeping: s.bookkeeping });
+  assert.deepEqual(s.read(), before, "stop means plain Claude Code again, not a dead port");
+});
+
+test("a base URL you set yourself is neither pointed elsewhere nor removed by stop", () => {
+  const s = sandbox({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:8787" } });
+
+  const { skipped } = routeClaude({ file: s.file, bookkeeping: s.bookkeeping, port: 61820 });
+  assert.ok(skipped.includes("env.ANTHROPIC_BASE_URL"));
+  assert.equal(s.read().env.ANTHROPIC_BASE_URL, "http://127.0.0.1:8787");
+
+  unrouteClaude({ file: s.file, bookkeeping: s.bookkeeping });
+  assert.equal(s.read().env.ANTHROPIC_BASE_URL, "http://127.0.0.1:8787");
 });

@@ -76,6 +76,21 @@ revived (its port taken by something else, for instance) does it do anything vis
 reverses the settings patch and lets you know routing is off, rather than leaving every request
 in that session pointed at a dead proxy.
 
+The pointer follows the daemon. `jev-daemon start` writes `ANTHROPIC_BASE_URL` and the
+`preflight` hook into `settings.json`, and `jev-daemon stop` takes exactly those keys back out
+again — so a stopped daemon leaves plain Claude Code behind, not a closed port that every new
+session still names. A daemon launchd starts on its own (at login, or after a crash) does the
+same before it accepts its first connection, and `restart` keeps the pointer in place. Both
+directions reuse `install`'s bookkeeping: anything you set yourself is left alone, and `stop`
+never removes a key it did not add.
+
+`stop` is sticky. It records the choice in `~/.jev-router/stopped`, and everything that could
+otherwise turn routing back on by itself — the hook held in an already-open session's memory,
+launchd's `RunAtLoad` at the next login — serves without re-pointing `settings.json` while that
+file exists. If you want the daemon's port back anyway, the supervised one comes up and waits;
+only `jev-daemon start` (or `install`, or `restart`) clears the marker and routes Claude at it
+again. Sessions already open keep whatever they were launched with until you restart them.
+
 Once the agent is installed, `jev-daemon start` and the hook's revive both go through launchd,
 so the daemon that ends up running is always the supervised one. `jev-daemon stop` and
 `jev-daemon restart` never cut a reply mid-stream: the daemon stops taking new connections at

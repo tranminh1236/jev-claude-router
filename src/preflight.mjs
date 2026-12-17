@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { defaultPort, probe, startDaemon } from "./daemon.mjs";
 import { unpatchSettings, writeAtomic } from "./claude-settings.mjs";
@@ -51,7 +51,9 @@ export function rememberSession({ file, sessionId, cwd, max = 200 }) {
  * The SessionStart hook's entire job: make sure *some* daemon of ours is reachable before the
  * session's first request hits it, without ever being the reason a session fails to open.
  *
- * Four states, cheapest first:
+ * Five outcomes, cheapest first:
+ *  - "stopped": `~/.jev-router/stopped` records a stop the person asked for. Nothing is
+ *    revived and the patch is left alone - `start` is what turns routing back on.
  *  - "healthy": the probe says a daemon of ours is already up. One probe, no process spawn.
  *  - "disarmed" (foreign): the probe finds a server on the port that isn't ours. A stranger
  *    there would receive every session's auth header and prompt if left "healthy" - settings
@@ -94,6 +96,14 @@ export async function preflight({ input, port = defaultPort(), paths, deps = {} 
       }
       return { outcome: "disarmed", notice };
     };
+
+    // A `stop` the person asked for, not a daemon that fell over: reviving it here would be
+    // the hook undoing a deliberate choice, and the patch that comes back with it would point
+    // every new session at a port that was just turned off. Checked before the probe, because
+    // whether the port answers says nothing about whether it is wanted.
+    if (paths.stopped && existsSync(paths.stopped)) {
+      return { outcome: "stopped", notice: null };
+    }
 
     const state = await d.probe(port);
 

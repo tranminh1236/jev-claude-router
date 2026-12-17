@@ -100,6 +100,15 @@ function validatePatchArgs({ port, hookCommand }) {
   }
 }
 
+/**
+ * The SessionStart hook's exact command line. One literal, because two call sites that both
+ * build it by hand (`install` and the daemon's own `start`) would drift the moment a port or a
+ * subcommand changes - and a drifted command is a hook entry `unrouteClaude` never recognises.
+ */
+export function preflightHookCommand(port) {
+  return `jev-router preflight --port ${port}`;
+}
+
 function loadBookkeeping(path) {
   let raw;
   try {
@@ -420,4 +429,24 @@ export function unpatchSettings({ file, bookkeeping }) {
   saveBookkeeping(bookkeeping, record);
 
   return { restored: result.restored };
+}
+
+/**
+ * Points Claude Code at a daemon that is (or is about to be) serving on `port`: the same
+ * reversible patch `install` applies, named for the lifecycle `jev-daemon start`/`stop` drive.
+ * `start` calls this, `stop` calls `unrouteClaude`, and because both go through this module's
+ * bookkeeping record, what `stop` takes back out is exactly what `start` put in - never a key
+ * the user set themselves.
+ */
+export function routeClaude({ file, bookkeeping, port }) {
+  return patchSettings({ file, bookkeeping, port, hookCommand: preflightHookCommand(port) });
+}
+
+/**
+ * Takes that patch back out again, leaving whatever Claude Code did before `start` - bare
+ * defaults when nothing was set, the user's own base URL and model when they had one. This is
+ * what makes `stop` mean "back to Claude", not "every new session hangs on a dead port".
+ */
+export function unrouteClaude({ file, bookkeeping }) {
+  return unpatchSettings({ file, bookkeeping });
 }

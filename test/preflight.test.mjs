@@ -7,7 +7,12 @@ import { preflight, rememberSession } from "../src/preflight.mjs";
 
 const paths = () => {
   const dir = mkdtempSync(join(tmpdir(), "jev-preflight-"));
-  return { sessions: join(dir, "sessions.json"), settings: join(dir, "settings.json"), bookkeeping: join(dir, "install.json") };
+  return {
+    sessions: join(dir, "sessions.json"),
+    settings: join(dir, "settings.json"),
+    bookkeeping: join(dir, "install.json"),
+    stopped: join(dir, "stopped"),
+  };
 };
 const input = { session_id: "ses-1", cwd: "/Users/it/Documents/MySource/jev-router" };
 
@@ -49,6 +54,29 @@ test("a foreign server on the port disarms the patch instead of being treated as
   assert.equal(unpatched, 1);
   assert.match(out.notice, /port 1\b/);
   assert.doesNotMatch(out.notice, /would not start/, "must use the foreign-specific message, not the dead-daemon one");
+});
+
+test("a stop you asked for is not undone by the hook reviving the daemon", async () => {
+  const p = paths();
+  writeFileSync(p.stopped, "2026-12-04T03:00:00.000Z\n");
+  let probed = 0;
+  let started = 0;
+  const out = await preflight({
+    input, port: 1, paths: p,
+    deps: {
+      probe: async () => {
+        probed++;
+        return "dead";
+      },
+      startDaemon: async () => {
+        started++;
+        return { already: false };
+      },
+    },
+  });
+  assert.equal(out.outcome, "stopped");
+  assert.equal(probed, 0, "no probe: whether the port answers says nothing about whether it is wanted");
+  assert.equal(started, 0);
 });
 
 test("the session map is bounded and keeps the newest entries", () => {
