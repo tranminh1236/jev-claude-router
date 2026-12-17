@@ -99,6 +99,7 @@ delete process.env.JEV_DEBUG;
 let home = join(ROOT, "boot");
 mkdirSync(home);
 process.env.HOME = home;
+if (WINDOWS) process.env.USERPROFILE = home;
 
 const { probe, startDaemon, stopDaemon, restartDaemon, statePaths } = await import("../src/daemon.mjs");
 const { startProxy } = await import("../src/proxy.mjs");
@@ -143,6 +144,7 @@ const readPid = () => {
 async function fresh(t, { installed = false, loaded = false } = {}) {
   home = mkdtempSync(join(ROOT, "home-"));
   process.env.HOME = home;
+  if (WINDOWS) process.env.USERPROFILE = home;
   const fake = join(home, "fake-launchd");
   mkdirSync(fake);
   process.env.FAKE_LAUNCHCTL_DIR = fake;
@@ -185,6 +187,62 @@ const exitOf = (child) =>
   child.exitCode !== null || child.signalCode !== null
     ? Promise.resolve({ code: child.exitCode, signal: child.signalCode })
     : new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
+
+/** Runs the real CLI against this test's throwaway HOME, resolving with its exit code. */
+const cli = (args) =>
+  new Promise((resolve) => {
+    const child = spawn(process.execPath, [DAEMON_BIN, ...args], { env: { ...process.env }, stdio: "ignore" });
+    child.once("exit", (code) => resolve(code));
+  });
+
+test("start points claude at the daemon, and stop hands claude back", async (t) => {
+  const { port } = await fresh(t);
+  const settingsFile = join(home, ".claude", "settings.json");
+  mkdirSync(dirname(settingsFile), { recursive: true });
+  const before = {
+    env: { CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN: "1" },
+    permissions: { allow: ["Bash(rtk git *)"] },
+    hooks: { SessionStart: [{ hooks: [{ type: "command", command: "gbrain hook session-start" }] }] },
+  };
+  writeFileSync(settingsFile, JSON.stringify(before, null, 2));
+  const settings = () => JSON.parse(readFileSync(settingsFile, "utf8"));
+
+  assert.equal(await cli(["start", "--port", String(port)]), 0);
+  const routed = settings();
+  assert.equal(routed.env.ANTHROPIC_BASE_URL, `http://127.0.0.1:${port}`);
+  assert.equal(routed.env.CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN, "1");
+  assert.equal(routed.hooks.SessionStart.length, 2, "the preflight hook is appended, never replacing yours");
+  assert.deepEqual(routed.permissions, before.permissions);
+
+  assert.equal(await cli(["stop"]), 0);
+  assert.deepEqual(settings(), before, "a stopped daemon must not leave sessions pointed at a closed port");
+
+  // Nothing left running is not a reason to leave a stale pointer behind either: this is the
+  // state a daemon that crashed on its own leaves, and `stop` is how a person clears it.
+  assert.equal(await cli(["stop"]), 0);
+  assert.deepEqual(settings(), before);
+});
+
+test("a revive after stop leaves claude where stop left it", async (t) => {
+  const { port, foreground } = await fresh(t);
+  const settingsFile = join(home, ".claude", "settings.json");
+  mkdirSync(dirname(settingsFile), { recursive: true });
+  const before = { env: { CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN: "1" } };
+  writeFileSync(settingsFile, JSON.stringify(before, null, 2));
+  const settings = () => JSON.parse(readFileSync(settingsFile, "utf8"));
+
+  assert.equal(await cli(["start", "--port", String(port)]), 0);
+  assert.equal(settings().env.ANTHROPIC_BASE_URL, `http://127.0.0.1:${port}`);
+  assert.equal(await cli(["stop"]), 0);
+  assert.deepEqual(settings(), before);
+
+  // Exactly what a session still holding the preflight hook in memory does: brings a daemon up
+  // without the `start` subcommand's own path. It must serve without re-pointing settings.
+  const revived = foreground();
+  await waitFor(async () => (await probe(port)) === "ours", 5000, "the revived daemon to come up");
+  assert.deepEqual(settings(), before, "a revive must not undo a stop you asked for");
+  revived.kill("SIGTERM");
+});
 
 test("a running daemon writes timestamped lines to daemon.log", async (t) => {
   const { port, foreground, log } = await fresh(t);

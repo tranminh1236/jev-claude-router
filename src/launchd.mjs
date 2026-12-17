@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { patchSettings, unpatchSettings, writeAtomic } from "./claude-settings.mjs";
+import { routeClaude, unpatchSettings, writeAtomic } from "./claude-settings.mjs";
 import { DRAIN_MS, probe, statePaths } from "./daemon.mjs";
 import { ENV_FILE_HINT, jevKey, loadEnv } from "./env.mjs";
 
@@ -293,10 +293,9 @@ export async function installAgent({ port, home = homedir() } = {}) {
       version: packageVersion(),
     });
 
-    const patched = patchSettings({
+    const patched = routeClaude({
       file: settingsFile,
       port,
-      hookCommand: `jev-router preflight --port ${port}`,
       bookkeeping: paths.install,
     });
 

@@ -5,6 +5,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LABEL, guiDomain, launchdLoaded, plistPath, runLaunchctl } from "./launchd.mjs";
+import { routeClaude } from "./claude-settings.mjs";
+import { USER_SETTINGS } from "./settings.mjs";
 import { log, logTo } from "./log.mjs";
 import { MARKER_HEADER, startProxy } from "./proxy.mjs";
 
@@ -50,6 +52,11 @@ export function statePaths(home = homedir()) {
     log: join(dir, "daemon.log"),
     install: join(dir, "install.json"),
     decisions: join(dir, "decisions.jsonl"),
+    // A deliberate `stop`, as opposed to a daemon that merely died. It outlives the process
+    // because the thing that undoes a stop is not time but `start`: a session still holding the
+    // preflight hook in memory, or launchd's own RunAtLoad at the next login, would otherwise
+    // bring the daemon back and re-point settings at a port the person just turned off.
+    stopped: join(dir, "stopped"),
   };
 }
 
@@ -148,6 +155,26 @@ async function runForeground({ port, paths }) {
   // land there because spawnDetached points them at it - either way, JEV_DEBUG's lines must end
   // up in one place, timestamped, or they are useless for lining up against a session.
   logTo(paths.log);
+  // Before the first connection, not after: this process is the one route a launchd start at
+  // login, a detached spawn and a hand-run `start --foreground` all pass through, so patching
+  // here is what makes "the daemon is serving" and "settings.json points at it" the same state
+  // even when nobody ran the `start` subcommand's own path. Doing it before the listener opens
+  // also keeps this the only writer of the patch for this start.
+  //
+  // Unless routing was turned off on purpose: a revive from a session still holding the
+  // preflight hook, or launchd's RunAtLoad at login, must not undo the `stop` that turned it
+  // off. Only `start` clears that marker, so the daemon can serve without hijacking Claude.
+  if (existsSync(paths.stopped)) {
+    log(`routing stays off: ${paths.stopped} records a deliberate stop; \`jev-daemon start\` re-arms it`);
+  } else {
+    try {
+      routeClaude({ file: USER_SETTINGS, bookkeeping: paths.install, port });
+    } catch (err) {
+      // Serve anyway: a session that starts unrouted talks to the API directly, which is still
+      // better than a daemon that refuses to come up because settings.json is unwritable.
+      log(`could not point claude at this port: ${err.message}`);
+    }
+  }
   const proxy = await startProxy({ port, decisionLogFile: paths.decisions, trimDecisionLog: true });
   writeFileSync(paths.pid, String(process.pid));
   writeFileSync(paths.port, String(port));
