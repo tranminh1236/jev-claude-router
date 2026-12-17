@@ -99,6 +99,7 @@ delete process.env.JEV_DEBUG;
 let home = join(ROOT, "boot");
 mkdirSync(home);
 process.env.HOME = home;
+if (WINDOWS) process.env.USERPROFILE = home;
 
 const { probe, startDaemon, stopDaemon, restartDaemon, statePaths } = await import("../src/daemon.mjs");
 const { startProxy } = await import("../src/proxy.mjs");
@@ -143,6 +144,7 @@ const readPid = () => {
 async function fresh(t, { installed = false, loaded = false } = {}) {
   home = mkdtempSync(join(ROOT, "home-"));
   process.env.HOME = home;
+  if (WINDOWS) process.env.USERPROFILE = home;
   const fake = join(home, "fake-launchd");
   mkdirSync(fake);
   process.env.FAKE_LAUNCHCTL_DIR = fake;
